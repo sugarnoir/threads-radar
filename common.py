@@ -708,7 +708,7 @@ _PLACE_TRAVEL_BEFORE = re.compile(r"(?:\bin\s?|ＩＮ\s?|【)$", re.I)
 # 男性アカウント
 MALE_PATTERNS = [
     r"裏垢男子|裏アカ男子|うらあか男子|ウラアカ男子",
-    r"🚹",
+    r"🚹|♂|\u200d\u2642",
     r"男です|男性です|男だよ|男だぞ|男だけど|男なんで|男ですが|男ですよ|リアルで?🚹|リアルは男|中身は男|おじさんです|おっさんです",
     r"(?<![0-9０-９])[0-9０-９]{2}\s*(?:歳|才)\s*(?:の)?\s*(?:男|男性)",
     r"(?<![女病])男子です|(?<![女病])男子だよ|(?<![女])男子(?:ですが|なんで)",
@@ -739,6 +739,8 @@ BUSINESS_PATTERNS = [
     r"(?<![A-Za-z])(?:ad|PR)(?![A-Za-z])|【PR】|プロモーション",
     r"サーバーです|Discordサーバー|メンタルサーバー",
     r"愚痴聞き屋|話し相手サービス|傾聴サービス",
+    r"コミュニティ|登山部|女子部|女子サッカー|グルメンバー|LINEグル|雑談グル",
+    r"仕事(?:に)?つなが|フォロワー[0-9,]+人超え|SNS運用|副業|集客|デイトレ|株式投資|自己研鑽",
 ]
 
 # 女の子 / ネカマ ペルソナ
@@ -766,6 +768,9 @@ PERSONA_STYLE = [
     (r"依存先募集|依存先探|共依存(?:相手)?募集|メンヘラ|病み垢", "依存・メンヘラ・病み垢"),
     (r"元カレ|元彼|旦那|イケメン(?:と|が|な人)|イケボ", "恋愛相手（男性）への言及"),
     (r"(?<![私自])私(?![立物事])", "私"),
+    (r"さみしい|寂しい|一人暮らしさみしい|誰か会お|だれか会お|会える人|待ち合わせ|遊ぼ|飲みいこ|飲み行こ", "会いたい・寂しい呼びかけ"),
+    (r"へそ出し|ミニスカ|ニーハイ|地雷系|量産型|雰囲気|自撮り|パジャマ|部屋着", "ビジュアル・雰囲気系"),
+    (r"ナンパされた|声かけられた|ホテル行く|ホテル行っ|1回戦|ワンナイト|セフレ|えっち|エッチ|ムラムラ", "夜・出会い系文脈"),
 ]
 
 
@@ -912,7 +917,7 @@ def classify_target_account(display_name: str, bio: str, profile_tags: list[str]
     if spam:
         res["reason"] = f"対象外（業者・スパム：{spam}）"
         return res
-    persona_ok = bool(strong) or (fem_emoji >= 1 and len(style) >= 1)
+    persona_ok = bool(strong) or (fem_emoji >= 1 and len(style) >= 1) or (len(style) >= 2)
     if not persona_ok:
         res["reason"] = "対象外（女の子/ネカマ文脈なし）"
         return res
@@ -937,8 +942,12 @@ def classify_search_post(text: str, keyword: str | None = None) -> dict:
     if detect_vendor_spam(t):
         return {"ok": False, "reason": "対象外（業者・スパム）"}
     strong, style = persona_signals(t)
-    kw_strong, _ = persona_signals(keyword or "")
+    kw_strong, kw_style = persona_signals(keyword or "")
     fem = bool(FEMALE_EMOJI_RE.search(t))
-    if strong or kw_strong or (fem and style):
+    if strong or kw_strong or len(style) >= 2 or (fem and style):
         return {"ok": True, "reason": ""}
+    # 「大阪住み」「名古屋住み」などの地域単一ワード検索や、@mai_nyan0 型（地域＋会お/さみしい/募集）をプロフィール判定に回す
+    if keyword and re.search(r"住み|在住|寂しい|さみしい|かまって|甘えたい|通話|会える|ナンパ|依存|話し相手", keyword):
+        if not detect_business(t) and (style or kw_style or re.search(r"住み|在住|会お|会える|暇|ひま|通話|話そ|飲も|募集|寂しい|さみしい|仲良く|繋がり|つながり|友達|オフ会", t)):
+            return {"ok": True, "reason": ""}
     return {"ok": False, "reason": "対象外（女の子/ネカマ文脈なし）"}

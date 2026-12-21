@@ -209,8 +209,9 @@ class PlaywrightFetcher:
         self.cfg = cfg
         self.log = log
         self.timeout_ms = int(cfg.get("request_timeout_sec", 30)) * 1000
-        self.scroll_rounds = max(0, int(cfg.get("scroll_rounds", 3)))
-        self.profile_scroll_rounds = max(0, int(cfg.get("profile_scroll_rounds", 2)))
+        self.scroll_rounds = max(0, int(cfg.get("scroll_rounds", 4)))
+        self.profile_scroll_rounds = max(0, int(cfg.get("profile_scroll_rounds", 8)))
+        self.posts_per_account_target = max(1, int(cfg.get("posts_per_account_target", 20)))
         self.delay_min = float(cfg.get("scroll_delay_min_sec", 1.2))
         self.delay_max = max(self.delay_min, float(cfg.get("scroll_delay_max_sec", 2.4)))
         self.headless = bool(cfg.get("playwright_headless", True))
@@ -285,11 +286,12 @@ class PlaywrightFetcher:
         except Exception:
             pass
 
-    def _load_and_scroll(self, url: str, rounds: int, found_by: str | None = None) -> tuple[str, str, list[dict]]:
+    def _load_and_scroll(self, url: str, rounds: int, found_by: str | None = None,
+                         owner_username: str | None = None, target_posts: int | None = None) -> tuple[str, str, list[dict]]:
         self.stats["pages"] += 1
         self._polite_sleep()
         self._page.goto(url, wait_until="domcontentloaded", timeout=self.timeout_ms)
-        self._page.wait_for_timeout(2400)
+        self._page.wait_for_timeout(2200)
         final_url = self._page.url
         if "/login" in final_url:
             return self._page.content(), final_url, []
@@ -298,30 +300,41 @@ class PlaywrightFetcher:
         dom_by_code: dict[str, dict] = {}
         html_initial = self._page.content()
 
-        def harvest():
+        def harvest() -> int:
+            added = 0
             try:
                 items = self._page.evaluate(_DOM_HARVEST_JS) or []
                 for it in items:
                     c = it.get("code")
-                    if c and c not in dom_by_code:
+                    if not c:
+                        continue
+                    if owner_username and (it.get("username") or "").lower() != owner_username.lower():
+                        continue
+                    if c not in dom_by_code:
                         dom_by_code[c] = _normalize_dom_post(it, found_by=found_by)
+                        added += 1
             except Exception:
                 pass
+            return added
 
         harvest()
-        prev_h = 0
+        zero_streak = 0
         for _ in range(rounds):
+            if target_posts and len(dom_by_code) >= target_posts:
+                break
             self._dismiss_public_modals()
             try:
-                h = self._page.evaluate("() => document.body.scrollHeight")
                 self._page.evaluate("() => window.scrollTo(0, document.body.scrollHeight)")
             except Exception:
                 break
             self._polite_sleep()
-            harvest()
-            if h == prev_h:
-                break
-            prev_h = h
+            added = harvest()
+            if added == 0:
+                zero_streak += 1
+                if zero_streak >= 2:
+                    break
+            else:
+                zero_streak = 0
 
         html_final = self._page.content()
         combined_html = html_initial if ('"like_count"' in html_initial or '"follower_count"' in html_initial) else html_final
@@ -341,7 +354,9 @@ class PlaywrightFetcher:
         return merged, final_url
 
     def fetch_profile(self, url: str, username: str) -> tuple[dict, str]:
-        html, final_url, dom_posts = self._load_and_scroll(url, self.profile_scroll_rounds)
+        html, final_url, dom_posts = self._load_and_scroll(
+            url, self.profile_scroll_rounds, owner_username=username, target_posts=self.posts_per_account_target
+        )
         if "/login" in final_url:
             return {"username": username, "login_redirect": True}, final_url
         prof = parse_profile_page(html, username)
@@ -492,14 +507,25 @@ def collect(cfg: dict, limit: int | None = None, engine: str | None = None, log=
                 url = search_url(kw, serp)
                 posts = None
                 via = active_engine
-                if pw_fetcher is not None:
+                prefer_http = (engine or cfg.get("engine") or "auto").strip().lower() != "playwright"
+                if prefer_http:
                     try:
-                        posts, _ = pw_fetcher.fetch_search(url, kw)
+                        h, _ = http_fetcher.get(url)
+                        posts = parse_search_page(h, kw)
+                        via = "http"
+                    except FetchError:
+                        posts = None
+                if (not posts) and pw_fetcher is not None:
+                    try:
+                        pw_posts, _ = pw_fetcher.fetch_search(url, kw)
+                        posts = _merge_posts(posts or [], pw_posts or [])
+                        via = "playwright" if not prefer_http else "http+playwright"
                     except Exception as e:
                         pw_fetcher.stats["fallback_http"] += 1
-                        log(f"  [検索] {kw}: Playwright 失敗({e}) → HTTP フォールバック")
-                        via = "http-fallback"
-                if posts is None:
+                        if posts is None:
+                            log(f"  [検索] {kw}: Playwright 失敗({e}) → HTTP フォールバック")
+                            via = "http-fallback"
+                if posts is None and not prefer_http:
                     try:
                         h, _ = http_fetcher.get(url)
                         posts = parse_search_page(h, kw)
@@ -576,11 +602,11 @@ def collect(cfg: dict, limit: int | None = None, engine: str | None = None, log=
         tracked = [u for u in tracked if not db.is_excluded(conn, u)]
         targets = tracked[:cap]
         if cfg.get("require_regional_female_persona", False) and cfg.get("discover_new_accounts", True):
-            # 対象を絞った運用では、新規候補（地域×女の子/ネカマ検索で発見）を優先して巡回する
+            # 既存アクティブ（＋新規シード）を確実に上限まで更新しつつ、残枠を新規候補（地域×女の子/ネカマ検索で発見）に充てる
             fresh = [r["username"] for r in conn.execute(
                 "SELECT username FROM candidates WHERE status='new' ORDER BY last_seen DESC, hits DESC")]
             fresh = [u for u in fresh if u not in tracked and not db.is_excluded(conn, u)]
-            targets = fresh[:cap] + [u for u in tracked if u not in fresh][:max(0, cap - len(fresh[:cap]))]
+            targets = tracked[:cap] + fresh[:max(0, cap - len(tracked[:cap]))]
         elif cfg.get("discover_new_accounts", True):
             room = max(0, cap - len(targets)) if limit is None else max(0, limit - len(targets))
             room = min(room, int(cfg.get("max_discovered_profiles_per_run") or 0)) if limit is None else room
@@ -596,18 +622,36 @@ def collect(cfg: dict, limit: int | None = None, engine: str | None = None, log=
             prof = None
             fu = url
             via = active_engine
-            if pw_fetcher is not None:
+            prefer_http_prof = (engine or cfg.get("engine") or "auto").strip().lower() != "playwright"
+            if prefer_http_prof:
                 try:
-                    prof, fu = pw_fetcher.fetch_profile(url, u)
-                    if prof.get("login_redirect"):
-                        pw_fetcher.stats["fallback_http"] += 1
-                        prof = None
-                        via = "http-fallback"
+                    h, fu = http_fetcher.get(url)
+                    if "/login" not in fu:
+                        hp = parse_profile_page(h, u)
+                        if "error" not in hp:
+                            prof = hp
+                            via = "http"
+                except FetchError:
+                    prof = None
+            need_pw = pw_fetcher is not None and (
+                not prefer_http_prof
+                or prof is None
+                or (not prof.get("private") and len(prof.get("posts") or []) < 6)
+            )
+            if need_pw:
+                try:
+                    pw_prof, pw_fu = pw_fetcher.fetch_profile(url, u)
+                    if not pw_prof.get("login_redirect") and "error" not in pw_prof:
+                        if prof is None:
+                            prof, fu, via = pw_prof, pw_fu, "playwright"
+                        else:
+                            prof["posts"] = _merge_posts(prof.get("posts") or [], pw_prof.get("posts") or [], owner_username=prof.get("username") or u)
+                            via = "http+playwright"
                 except Exception as e:
                     pw_fetcher.stats["fallback_http"] += 1
-                    log(f"  [垢] @{u}: Playwright 失敗({e}) → HTTP フォールバック")
-                    prof = None
-                    via = "http-fallback"
+                    if prof is None:
+                        log(f"  [垢] @{u}: Playwright 失敗({e}) → HTTP フォールバック")
+                        via = "http-fallback"
 
             if prof is None:
                 try:
