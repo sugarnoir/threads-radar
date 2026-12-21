@@ -41,7 +41,16 @@ DEFAULT_CONFIG = {
     "user_agent_mode": "auto",
     "custom_user_agent": "",
     "low_follower_threshold": 1000,
+    "engine": "auto",
+    "playwright_executable_path": "",
+    "playwright_headless": True,
+    "scroll_rounds": 3,
+    "profile_scroll_rounds": 2,
+    "scroll_delay_min_sec": 1.2,
+    "scroll_delay_max_sec": 2.4,
+    "keyword_rotation": True,
     "auto_exclude_underage": True,
+    "auto_exclude_vendor_spam": True,
     "db_path": "data/threads_radar.db",
     "output_dir": "output",
 }
@@ -383,16 +392,24 @@ def search_url(q: str, serp_type: str | None = "default") -> str:
 # ---------------------------------------------------------------- classification
 UNDERAGE_PATTERNS = [
     (r"未成年", "未成年"),
+    (r"義務教育(?:中|未修了)", "義務教育中"),
     (r"中学生", "中学生"),
     (r"高校生", "高校生"),
-    (r"中[1-3一二三](?![0-9]|位|番|回|年|月|日|人|つ|個|名|割|時間|円|匹|本|枚|杯|階|等|着)", "中学生(学年明記)"),
-    (r"(?<![最最妙])高[1-3一二三](?![0-9]|位|番|回|年|月|日|人|つ|個|名|割|時間|円|匹|本|枚|杯|階|等|着)", "高校生(学年明記)"),
-    (r"(?<![A-Za-z])(?:S|L|F)?JK(?![A-Za-z])", "JK"),
-    (r"(?<![A-Za-z])JC(?![A-Za-z])", "JC"),
-    (r"女子校", "女子校明記"),
-    (r"(?<![0-9])1[0-7]\s*(?:歳|才)", "17歳以下の年齢明記"),
+    (r"(?<![0-9A-Za-z一-龥])中[1-3一二三](?![0-9]|位|番|回|年|月|日|人|つ|個|名|割|時間|円|匹|本|枚|杯|階|等|着|旬|盤|部|止|心|継|央|華|国|身|途)", "中学生(学年明記)"),
+    (r"(?<![最妙中高0-9A-Za-z一-龥])高[1-3一二三](?![0-9]|位|番|回|年|月|日|人|つ|個|名|割|時間|円|匹|本|枚|杯|階|等|着|速|度|圧|温|級|額|値|め|さ|い|く|め|低)", "高校生(学年明記)"),
+    (r"(?<![A-Za-z0-9_])(?:S|L|F)?JK[1-3]?(?![A-Za-z0-9_])", "JK"),
+    (r"(?<![A-Za-z0-9_])(?:S|L|F)?JC[1-3]?(?![A-Za-z0-9_])", "JC"),
+    (r"(?<![A-Za-z0-9_])DK[1-3]?(?![A-Za-z0-9_])", "DK(男子高校生)"),
+    (r"女子校|男子校", "在学(女子校/男子校)明記"),
+    (r"(?<![0-9])1[3-7]s*(?:歳|才|yo|y/o)(?![0-9])", "13〜17歳の年齢明記"),
+    (r"(?:年齢|年|歳|才)[:：\s]{0,2}1[3-7](?![0-9])", "13〜17歳の年齢明記"),
+    (r"(?<![0-9])(?:09|10|11|12|13)(?:line|世代|生まれ|年産)(?![0-9])", "未成年世代明記"),
 ]
-_UNDERAGE_NEG = re.compile(r"未成年(?:の方|者)?(?:は)?(?:お断り|禁止|NG|ng|不可|ダメ|だめ|ご遠慮)|18歳未満(?:の方)?(?:は)?(?:お断り|禁止|NG)")
+_UNDERAGE_NEG = re.compile(
+    r"(?:未成年|18歳未満|高校生|中学生|JK|JC|学生)(?:の方|者)?(?:は|も)?(?:お断り|禁止|NG|ng|不可|ダメ|だめ|ご遠慮|無理|NGです)"
+    r"|18歳以上|20歳以上|成人済み|社会人|大学生|専門学生",
+    re.I,
+)
 
 
 def detect_underage(*texts: str) -> str | None:
@@ -401,26 +418,43 @@ def detect_underage(*texts: str) -> str | None:
         return None
     cleaned = _UNDERAGE_NEG.sub(" ", joined)
     for pat, label in UNDERAGE_PATTERNS:
-        m = re.search(pat, cleaned)
+        m = re.search(pat, cleaned, re.I)
         if m:
             return f"{label}（「{m.group(0)}」）"
     return None
 
 
-DM_SOLICIT_RE = re.compile(
-    r"(?:DM|dm|ＤＭ|ディーエム|でぃーえむ)\s*(?:して|ください|下さい|下さい|下さい|きて|来て|こい|ちょうだい|ちょうだい|まって|待って|ください|募集|お待ち|してね|よろしく|どうぞ|OK|ok|🉑|くださいっ|ください！|下さい!|下さい！|下さい|下さい|下さい|下さい)?"
-)
-DM_STRONG_RE = re.compile(
-    r"(?:DM|dm|ＤＭ|ディーエム)\s*(?:して|ください|下さい|きて|来て|こい|ちょうだい|待って|まって|募集|歓迎|大歓迎|ください|OK|ok|まで|に来て|くださいね|してね|くださいっ|下さいっ|ください。|下さい。|ください！|下さい！|下さい!|下さい|下さい|下さい|下さい|下さい|下さい|下さい|下さい|下さい|下さい|下さい|下さい|下さい)?"
-)
+VENDOR_SPAM_PATTERNS = [
+    (r"闇バイト|裏バイト|高額バイト.*即日", "闇バイト・高額バイト誘導"),
+    (r"現金配布|PayPay配布|paypay配布|給付金配布|当選しました.*DM", "現金・PayPay配布スパム"),
+    (r"バイナリーオプション|FX自動売買|自動売買ツール|仮想通貨.*シグナル|日給\s*[0-9０-９]+万", "投資・自動売買スパム"),
+    (r"副業紹介|稼げる副業|スマホだけで月収\s*[0-9０-９]+万|即日振込.*副業", "副業勧誘業者"),
+    (r"無料登録で[0-9０-９]+円|紹介コード.*特典.*DM", "アフィ登録勧誘スパム"),
+]
+
+
+def detect_vendor_spam(*texts: str) -> str | None:
+    joined = " ".join(t for t in texts if t)
+    if not joined:
+        return None
+    for pat, label in VENDOR_SPAM_PATTERNS:
+        m = re.search(pat, joined, re.I)
+        if m:
+            return f"{label}（「{m.group(0)[:24]}」）"
+    return None
 
 
 def detect_dm_solicitation(text: str) -> bool:
     if not text:
         return False
-    return bool(re.search(r"(?:DM|dm|ＤＭ|ディーエム|でぃーえむ)[^。\n]{0,6}(?:して|ください|下さい|きて|来て|こい|ちょうだい|待っ|まっ|募集|歓迎|OK|ok|くれ|くださ|下さい|下さい|下さい|下さい)", text)
-                or re.search(r"(?:DM|dm|ＤＭ)(?:は|も)?(?:開放|解放)", text)
-                or re.search(r"(?:気軽に|ぜひ|よかったら)\s*(?:DM|dm|ＤＭ)", text))
+    return bool(
+        re.search(
+            r"(?:DM|dm|ＤＭ|ディーエム|でぃーえむ)[^。\n]{0,8}(?:して|ください|下さい|きて|来て|こい|ちょうだい|待っ|まっ|募集|歓迎|大歓迎|OK|ok|🉑|くれ|くださ|まで|よろしく|どうぞ|送って|飛ばして)",
+            text,
+        )
+        or re.search(r"(?:DM|dm|ＤＭ)(?:は|も)?(?:開放|解放|解放中|開放中|開けてます)", text)
+        or re.search(r"(?:気軽に|ぜひ|よかったら|興味ある方|気になる方)[^。\n]{0,6}(?:DM|dm|ＤＭ)", text)
+    )
 
 
 FUNNEL_ORDER = ["LINE誘導", "リンク集", "ASP・アフィ", "DM誘導", "Instagram誘導", "Discord誘導",
@@ -512,13 +546,48 @@ def classify_genre(text: str, fallback: str | None = None) -> str:
 
 
 # ---------------------------------------------------------------- similarity
+GENERIC_STOP_PHRASES = {
+    "寝落ち通話", "寝落ち通話募集", "通話募集", "通話相手募集", "通話相手募集中",
+    "深夜通話", "話し相手募集", "話し相手募集中", "依存先募集", "依存先探してます",
+    "だれか話そ", "誰か話そ", "だれか話そう", "誰か話そう", "だれか通話", "誰か通話",
+    "おはよ", "おはよう", "おはようございます", "おやすみ", "おやすみなさい",
+    "ひま", "暇", "ひますぎ", "暇すぎ", "かまって", "構って", "寂しい", "さみしい",
+    "眠れない", "ねむれない", "電話したい", "通話したい", "誰かいませんか", "だれかいませんか",
+    "いいねで気になった人お迎え", "いいねで気になった人お迎えいきます",
+}
+
+AFFILIATE_SHORTENER_HOSTS = (
+    "bit.ly", "tinyurl.com", "t.co", "amzn.to", "lin.ee", "lit.link", "linktr.ee",
+    "profcard.info", "potofu.me", "bento.me", "instabio.cc", "bio.site", "lnk-to.com",
+    "beacons.ai", "1link.jp", "a8.net", "moshimo.com", "dmm.co.jp", "al.dmm.co.jp",
+    "myfans.jp", "candfans.jp", "fantia.jp", "onlyfans.com", "note.com",
+)
+
+
 def normalize_text_for_sim(s: str) -> str:
     s = s or ""
     s = URL_RE.sub("", s)
     s = re.sub(r"[#＃][^\s#＃　]+", "", s)
     s = re.sub(r"@[A-Za-z0-9_.]+", "", s)
-    s = re.sub(r"[\s　]+", "", s)
+    s = re.sub(r"[\s　!！?？。、,.・…~〜ー―‐\-_()（）「」『』【】\[\]♪♫♡♥❤️💕✨🥺🙏😭笑wW]+", "", s)
     return s.lower()
+
+
+def is_generic_phrase(norm_text: str) -> bool:
+    if not norm_text:
+        return True
+    if norm_text in GENERIC_STOP_PHRASES:
+        return True
+    # 汎用定型句の繰り返しだけの場合も除外
+    rem = norm_text
+    for phrase in sorted(GENERIC_STOP_PHRASES, key=len, reverse=True):
+        rem = rem.replace(phrase, "")
+    return len(rem) < 12
+
+
+def is_affiliate_or_shortener_fp(fp: str) -> bool:
+    host = (fp or "").split("/", 1)[0].lower()
+    return any(host == h or host.endswith("." + h) for h in AFFILIATE_SHORTENER_HOSTS)
 
 
 def trigrams(s: str) -> set:

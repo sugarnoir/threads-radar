@@ -105,6 +105,11 @@ td:not(.txt),td .chip{white-space:nowrap}td.txt{min-width:220px}
 .muted{color:var(--muted)}.small{font-size:12px}
 .chip{display:inline-block;background:var(--chip);border-radius:999px;padding:1px 8px;font-size:11px;margin:1px 2px 1px 0;white-space:nowrap}
 .chip.lc-新興{background:#dbeafe;color:#1e40af}.chip.lc-上昇中{background:#dcfce7;color:#166534}.chip.lc-ピーク{background:#fef3c7;color:#92400e}.chip.lc-下降{background:#fee2e2;color:#991b1b}
+.chip.vel-real{background:rgba(16,185,129,.16);color:#047857;border-color:rgba(16,185,129,.35);font-weight:600}
+:root[data-theme=dark] .chip.vel-real{color:#6ee7b7}
+.chip.vel-est{opacity:.8}
+.chip.eng{background:rgba(59,130,246,.14);color:#1d4ed8;border-color:rgba(59,130,246,.32);font-weight:600}
+:root[data-theme=dark] .chip.eng{color:#93c5fd}
 .chip.dm{background:#fce7f3;color:#9d174d}.chip.au-高{background:#fee2e2;color:#991b1b}.chip.au-中{background:#fef3c7;color:#92400e}
 .bar{height:7px;background:var(--chip);border-radius:4px;overflow:hidden;min-width:60px}.bar>i{display:block;height:100%;background:var(--accent)}
 .plist{list-style:none;padding:0;margin:0}.plist li{padding:8px 0;border-bottom:1px dashed var(--line)}.plist li:last-child{border-bottom:none}
@@ -179,7 +184,7 @@ function postCols(){
     {label:"返信", key:"replies", num:true},
     {label:"RP", key:"reposts", num:true},
     {label:"いいね÷フォロワー", key:"likes_per_follower", num:true, render:r => r.likes_per_follower === null || r.likes_per_follower === undefined ? fmt(null) : r.likes_per_follower.toLocaleString() + "倍"},
-    {label:"伸び/時", key:"velocity_per_hour", num:true, render:r => fmt(r.velocity_per_hour) + '<div class="muted small">' + ((r.velocity_mode||"").startsWith("実測") ? "実測" : "推定") + '</div>'},
+    {label:"伸び/時", key:"velocity_per_hour", num:true, render:r => fmt(r.velocity_per_hour) + '<div><span class="chip ' + ((r.velocity_mode||"").startsWith("実測") ? 'vel-real">実測' : 'vel-est">推定') + '</span>' + (r.snapshot_count ? ' <span class="muted small">(' + r.snapshot_count + '回)</span>' : '') + '</div>'},
     {label:"伸びた要因（自動）", key:"factor_note", cls:"small"},
     {label:"地域", key:"regions", render:r => chips(r.regions)}];
 }
@@ -195,9 +200,9 @@ function renderSummary(){
     kpi("追跡アカウント", s.accounts) + kpi("収集した投稿", s.posts) + kpi("タグ・トピック", s.tags) +
     kpi("少フォロワー垢（≤" + s.low_follower_threshold + "）", s.low_follower_accounts) + kpi("少フォロワーバズ投稿", s.low_follower_viral_posts) +
     kpi("DM誘導のある垢", s.dm_solicitation_accounts) + kpi("除外（うち未成年）", s.excluded + " / " + s.underage_excluded) +
-    kpi("新規候補", s.candidates_new) + kpi("実行回数", s.runs) + kpi("複数回観測した投稿", s.posts_with_multiple_snapshots) +
+    kpi("新規候補", s.candidates_new) + kpi("実行回数 / エンジン", s.runs + " (" + (s.active_engine || "-") + ")") + kpi("総スナップショット", s.total_snapshots || s.post_snapshots) + kpi("伸び/時 実測 vs 推定", (s.measured_velocity_posts || 0) + " / " + (s.estimated_velocity_posts || 0)) +
   '</div>' +
-  '<div class="note small">最終更新: ' + esc((s.generated_at||"").replace("T"," ").slice(0,19)) + ' JST ／ ' + esc(D.meta.data_source) + '<br>' + esc(D.meta.views_note) + (s.posts_with_multiple_snapshots ? "" : " 伸び/時は現時点では「推定（いいね÷投稿からの経過時間）」です。2回以上収集するとスナップショット差分による実測値に切り替わります。") + '</div>' +
+  '<div class="note small">最終更新: ' + esc((s.generated_at||"").replace("T"," ").slice(0,19)) + ' JST ／ 収集エンジン: <span class="chip eng">' + esc(s.active_engine || "-") + '</span> ／ 総スナップショット ' + fmt(s.total_snapshots || s.post_snapshots) + '件（複数回観測 ' + fmt(s.posts_with_multiple_snapshots) + '投稿）<br>' + esc(D.meta.data_source) + '<br>' + esc(D.meta.views_note) + (s.posts_with_multiple_snapshots ? "" : " 伸び/時は現時点では「推定（いいね÷投稿からの経過時間）」です。2回以上収集するとスナップショット差分による実測値に切り替わります。") + '</div>' +
   '<div class="grid2">' +
     '<div class="card"><h2>🔥 反応が大きい投稿 TOP5</h2><ul class="plist">' + ((s.top5_hot||[]).map((p,i) => postItem(p, i, p => 'いいね ' + fmt(p.likes) + '・返信 ' + fmt(p.replies) + '・RP ' + fmt(p.reposts))).join("") || '<li class="muted">なし</li>') + '</ul></div>' +
     '<div class="card"><h2>🚀 少フォロワーで伸びた投稿 TOP5</h2><ul class="plist">' + ((s.top5_low_follower||[]).map((p,i) => postItem(p, i, p => 'いいね ' + fmt(p.likes) + '（' + fmt(p.likes_per_follower) + '倍）')).join("") || '<li class="muted">なし</li>') + '</ul></div>' +
@@ -289,7 +294,7 @@ function renderLinks(){
     {label:"疑いスコア", key:"score", num:true, render:p => '<b>' + p.score + '</b> <span class="chip au-' + p.level + '">' + p.level + '</span>'},
     {label:"根拠", key:"reasons", render:p => chips(p.reasons)}];
   const cl = D.clusters.map((g,i) => '<li><span class="rank">' + (i+1) + '</span>' + g.map(uLink).join(" ・ ") + '</li>').join("");
-  return '<div class="card"><h2>同一運営の疑いがあるペア</h2><p class="small muted">プロフィール/投稿内の同一リンク（リンク指紋）、投稿文・プロフィール文の類似度、同一文面、5分以内の同一トピック投稿から算出（0〜100）。あくまで「疑い」であり断定ではありません。</p>' +
+  return '<div class="card"><h2>同一運営の疑いがあるペア</h2><p class="small muted">アフィ/短縮URL・同一リンク指紋、28文字以上の長文投稿の一致/酷似（定型短文除外）、プロフィール文テンプレート一致、5分以内の同トピック同時投稿（2回以上または他シグナル併用）から算出（スコア35以上で表示）。あくまで「疑い」であり断定ではありません。</p>' +
   table("pairs", cols, D.pairs, {sort:2}) + '</div>' +
   '<div class="card"><h2>つながりのグループ</h2><ul class="plist">' + (cl || '<li class="muted">グループは検出されていません</li>') + '</ul></div>';
 }
@@ -299,7 +304,7 @@ function renderCands(){
     {label:"見つかった検索語", key:"found_by"},{label:"出現回数", key:"hits", num:true},{label:"フォロワー", key:"followers", num:true},
     {label:"サンプル投稿", key:"sample_text", cls:"txt small", render:c => c.sample_url ? pLink(c.sample_url, c.sample_text || "投稿") : esc(c.sample_text)},
     {label:"理由", key:"reason", cls:"small"},{label:"最終検出", key:"last_seen", render:c => esc((c.last_seen||"").replace("T"," ").slice(0,16))}];
-  const ecols = [{label:"アカウント", key:"username", render:e => uLink(e.username)},{label:"種別", key:"kind", render:e => '<span class="chip">' + esc({manual:"手動", underage:"未成年", config:"設定ファイル", import:"インポート"}[e.kind] || e.kind) + '</span>'},
+  const ecols = [{label:"アカウント", key:"username", render:e => uLink(e.username)},{label:"種別", key:"kind", render:e => '<span class="chip">' + esc({manual:"手動", underage:"未成年", spam:"業者/スパム", config:"設定ファイル", import:"インポート"}[e.kind] || e.kind) + '</span>'},
     {label:"理由", key:"reason"},{label:"登録日時", key:"created_at", render:e => esc((e.created_at||"").replace("T"," ").slice(0,16))}];
   const ucols = [{label:"アカウント", key:"username", render:e => uLink(e.username)},{label:"状態", key:"status"},{label:"エラー", key:"last_error"}];
   return '<div class="card"><h2>新規候補（検索で見つかったアカウント）</h2><p class="small muted">追跡に追加するには <code>python3 run.py --add @ユーザー名</code>、除外するには <code>python3 run.py --exclude @ユーザー名</code> を実行してください。</p>' +
@@ -311,7 +316,7 @@ function renderCands(){
 function renderGuide(){
   return '<div class="card"><h2>見方・指標の説明</h2>' +
   '<h3 class="sec">データについて</h3><ul>' +
-  '<li>threads.com の公開検索ページと公開プロフィールページのHTMLだけを取得しています（ログイン・APIキー不要）。</li>' +
+  '<li>threads.com の公開検索ページ・公開プロフィールページを Playwright 実ブラウザ巡回（スクロール取得）または HTTP 公開HTML取得で収集しています（ログイン・非公開API不要）。</li>' +
   '<li>プロフィールページで取得できるのは直近の投稿（最大15件前後）です。公開検索は1キーワードあたり十数〜数十件程度です。</li>' +
   '<li>他人の投稿の閲覧数は公開されていないため、いいね・返信・リポスト・引用で評価しています。</li></ul>' +
   '<h3 class="sec">指標</h3><ul>' +
@@ -321,7 +326,7 @@ function renderGuide(){
   '<li><b>タグスコア</b>: 少フォロワー押し上げ・投稿量・伸び・競合の少なさをパーセンタイル順位で加重合成した 0〜100。</li>' +
   '<li><b>ライフサイクル</b>: 新興（投稿が少ないが最近出現）/ 上昇中（直近3日が前3日より20%以上増）/ ピーク（一定量あり横ばい）/ 下降（20%以上減）。</li>' +
   '<li><b>自動化疑い</b>: 固定分投稿・等間隔投稿・定型文連投・同一トピック連投・短時間連投/高頻度・低反応の量産・同時刻同トピック投稿の7シグナル合計（0〜100）。</li>' +
-  '<li><b>同一運営疑い</b>: 同一リンク・文面類似・同一文面・同時刻投稿から算出。断定ではなく確認のきっかけとして使ってください。</li></ul>' +
+  '<li><b>同一運営疑い</b>: アフィ/短縮URL・同一リンク、28文字以上の長文類似/一致（定型短文を除外）、プロフィール文テンプレート一致、複数回の同時刻同トピック投稿から算出（35点以上）。断定ではなく確認のきっかけとして使ってください。</li></ul>' +
   '<h3 class="sec">除外ルール</h3><ul>' +
   '<li>プロフィールや投稿に「未成年」「中学生」「高校生」「JK/JC/SJK/LJK/FJK」「女子校」などを明記したアカウントは自動で除外し、投稿も保存しません。</li>' +
   '<li>DM誘導（「DMして」「DMください」など）は除外せずタグ付けして表示します。</li>' +
@@ -332,7 +337,7 @@ function renderGuide(){
 
 function render(){
   document.getElementById('tabs').innerHTML = TABS.map(([k,l]) => '<button data-tab="' + k + '" class="' + (S.tab===k?'on':'') + '">' + l + '</button>').join("");
-  document.getElementById('meta').textContent = '更新 ' + String(D.summary.generated_at||"").replace("T"," ").slice(0,16) + ' JST ・ ' + D.summary.accounts + '垢 / ' + D.summary.posts + '投稿';
+  document.getElementById('meta').textContent = '更新 ' + String(D.summary.generated_at||"").replace("T"," ").slice(0,16) + ' JST ・ ' + D.summary.accounts + '垢 / ' + D.summary.posts + '投稿 ・ Snap ' + (D.summary.total_snapshots || D.summary.post_snapshots || 0) + ' ・ Engine: ' + (D.summary.active_engine || '-');
   const fn = {summary:renderSummary, tags:renderTags, posts:renderPosts, accounts:renderAccounts, regions:renderRegions, links:renderLinks, cands:renderCands, guide:renderGuide}[S.tab] || renderSummary;
   document.getElementById('main').innerHTML = '<section class="tab on">' + fn() + '</section>';
   Object.keys(TABLES).forEach(id => { if (document.getElementById(id+'-body')) drawTable(id); });

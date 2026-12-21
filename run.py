@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import argparse
+import shutil
 import sys
 import time
 import traceback
@@ -93,6 +94,7 @@ def main(argv=None) -> int:
     ap.add_argument("--config", default=None, help="config.json のパス")
     ap.add_argument("--skip-collect", action="store_true", help="収集せず SQLite から分析・出力のみ")
     ap.add_argument("--limit", type=int, default=None, help="巡回するプロフィール数の上限（お試し用）")
+    ap.add_argument("--engine", choices=["auto", "playwright", "http"], default=None, help="収集エンジン (auto / playwright / http)")
     ap.add_argument("--add", metavar="@USERNAME", help="追跡アカウントを追加")
     ap.add_argument("--exclude", metavar="@USERNAME", help="除外リストに追加")
     ap.add_argument("--reason", default=None, help="--exclude の理由")
@@ -131,10 +133,10 @@ def main(argv=None) -> int:
     if not args.skip_collect and not args.import_json and not edit:
         print("[1/3] 収集（公開ページ）")
         try:
-            st = collect(cfg, limit=args.limit)
+            st = collect(cfg, limit=args.limit, engine=args.engine)
             print(f"  収集結果: 検索 {st['keywords_ok']}/{st['keywords_requested']}語 成功, 検索で発見 {st['search_posts_found']}件, "
                   f"プロフィール {st['profiles_ok']}/{st['profiles_requested']}件 成功 (失敗 {st['profiles_failed']}), "
-                  f"新規 {st['new_accounts']}件, 未成年除外 {st['underage_excluded']}件, HTTPリクエスト {st['http']['requests']}回")
+                  f"新規 {st['new_accounts']}件, 未成年除外 {st['underage_excluded']}件, 業者除外 {st.get('vendor_excluded', 0)}件, "f"エンジン={st.get('engine')}, " + (f"PW成功 {st['playwright']['ok']} / HTTPフォールバック {st['playwright']['fallback_http']} / DOM補完+{st['playwright']['dom_extra_posts']}件, " if st.get("playwright") else "") + f"HTTPリクエスト {st['http']['requests']}回")
             if st["failures"]:
                 print("  取得できなかったもの:")
                 for f in st["failures"][:20]:
@@ -152,6 +154,13 @@ def main(argv=None) -> int:
     a = analyze(cfg)
     print("[3/3] CSV / HTML 出力")
     render(cfg, a)
+    docs_dir = Path(cfg.get("docs_dir") or (Path(__file__).resolve().parent / "docs"))
+    out_dir = Path(cfg.get("output_dir") or "output")
+    out_dir = out_dir if out_dir.is_absolute() else Path(__file__).resolve().parent / out_dir
+    if docs_dir.exists() and (out_dir / "index.html").exists():
+        shutil.copy2(out_dir / "index.html", docs_dir / "index.html")
+        (docs_dir / ".nojekyll").write_text("", encoding="utf-8")
+        print(f"  GitHub Pages 同期: {docs_dir / 'index.html'}")
     print(f"完了 ({time.time() - t0:.1f}秒)。output/index.html をブラウザで開いてください。")
     return rc
 

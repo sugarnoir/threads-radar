@@ -12,7 +12,7 @@ from pathlib import Path
 import db
 from common import (BASE_DIR, FUNNEL_ORDER, classify_genre, detect_other_places, detect_regions, fmt_jst,
                     iso_now, jaccard, median, normalize_text_for_sim, now_jst, parse_ts, percentile_ranks,
-                    trigrams, url_fingerprint)
+                    is_affiliate_or_shortener_fp, is_generic_phrase, trigrams, url_fingerprint)
 
 
 def _r(x, n=2):
@@ -552,11 +552,11 @@ def analyze(cfg: dict, log=print) -> dict:
             "funnels": dict(Counter(f for a in accs for f in a["funnels"]).most_common()),
         })
 
-    # ---------------- same-operator suspicion
+    # ---------------- same-operator suspicion (厳格化: 短文・定型文の誤一致を排除)
     pair_scores = {}
 
     def add_pair(a, b, pts, reason):
-        if not a or not b or a == b:
+        if not a or not b or a == b or pts <= 0:
             return
         k = tuple(sorted([a, b]))
         d = pair_scores.setdefault(k, {"account_a": k[0], "account_b": k[1], "score": 0, "reasons": []})
@@ -574,41 +574,54 @@ def analyze(cfg: dict, log=print) -> dict:
         a["link_fingerprints"] = sorted(fps)
         for fp in fps:
             fp_owners[fp].add(a["username"])
+    generic_roots = {"instagram.com", "x.com", "twitter.com", "note.com", "lit.link", "linktr.ee", "youtube.com", "tiktok.com", "line.me"}
     for fp, owners in fp_owners.items():
         arr = sorted(owners)
-        if len(arr) < 2 or len(arr) > 10:
+        if len(arr) < 2 or len(arr) > 10 or fp in generic_roots:
             continue
-        generic = fp in ("instagram.com", "x.com", "twitter.com", "note.com", "lit.link", "youtube.com", "tiktok.com")
+        is_aff = is_affiliate_or_shortener_fp(fp)
+        pts = 50 if is_aff else 45
+        label = f"アフィ・短縮/誘導リンク一致（{fp[:42]}）" if is_aff else f"同一リンク共有（{fp[:42]}）"
         for i in range(len(arr)):
             for j in range(i + 1, len(arr)):
-                add_pair(arr[i], arr[j], 15 if generic else 45, f"同一リンク共有（{fp[:40]}）")
+                add_pair(arr[i], arr[j], pts, label)
 
     sigs = []
     for a in acc_rows:
         ap = posts_by_acc.get(a["username"], [])
-        norm = normalize_text_for_sim(" ".join(p["text"] for p in ap) + " " + a["bio"])
-        if len(norm) >= 12:
-            sigs.append((a["username"], trigrams(norm), normalize_text_for_sim(a["bio"])))
+        norm = normalize_text_for_sim(" ".join(p["text"] for p in ap))
+        bio_norm = normalize_text_for_sim(a["bio"])
+        sigs.append((
+            a["username"],
+            trigrams(norm) if (len(norm) >= 40 and not is_generic_phrase(norm)) else None,
+            bio_norm if (len(bio_norm) >= 18 and not is_generic_phrase(bio_norm)) else "",
+        ))
     for i in range(len(sigs)):
         for j in range(i + 1, len(sigs)):
-            sim = jaccard(sigs[i][1], sigs[j][1])
-            if sim >= 0.4:
-                add_pair(sigs[i][0], sigs[j][0], round(sim * 45), f"文面類似（{round(sim * 100)}%）")
+            if sigs[i][1] and sigs[j][1]:
+                sim = jaccard(sigs[i][1], sigs[j][1])
+                if sim >= 0.55:
+                    add_pair(sigs[i][0], sigs[j][0], round(sim * 45), f"投稿文全体の類似（{round(sim * 100)}%）")
             bi, bj = sigs[i][2], sigs[j][2]
-            if len(bi) >= 8 and len(bj) >= 8:
+            if bi and bj:
                 bs = jaccard(trigrams(bi), trigrams(bj))
-                if bs >= 0.6:
-                    add_pair(sigs[i][0], sigs[j][0], round(bs * 30), f"プロフィール文が類似（{round(bs * 100)}%）")
-    for a, b in simul_pairs:
-        if a in acc_map and b in acc_map:
-            add_pair(a, b, 20, "5分以内に同じトピックで投稿")
-    # Signal E: 個別投稿どうしの文面類似（アカウント全体を連結すると薄まるため投稿単位でも比較）
+                if bs >= 0.70:
+                    add_pair(sigs[i][0], sigs[j][0], 35, f"プロフィール文テンプレート一致（{round(bs * 100)}%）")
+
+    simul_counts = Counter(tuple(sorted([a, b])) for a, b in simul_pairs if a in acc_map and b in acc_map and a != b)
+    for (a, b), cnt in simul_counts.items():
+        if cnt >= 2:
+            add_pair(a, b, 35, f"5分以内の同トピック同時投稿×{cnt}回")
+        else:
+            add_pair(a, b, 15, "5分以内の同トピック同時投稿（補助）")
+
+    # Signal E: 個別投稿どうしの長文類似（28文字以上・定型句除外）
     indiv = []
     for p in top_level:
         if p["username"] not in acc_map:
             continue
         n = normalize_text_for_sim(p["text"])
-        if len(n) >= 6:
+        if len(n) >= 28 and not is_generic_phrase(n):
             indiv.append((p["username"], n, trigrams(n)))
     best_sim = {}
     for i in range(len(indiv)):
@@ -616,28 +629,29 @@ def analyze(cfg: dict, log=print) -> dict:
             if indiv[i][0] == indiv[j][0]:
                 continue
             sim = jaccard(indiv[i][2], indiv[j][2])
-            if sim >= 0.6:
+            if sim >= 0.72:
                 k = tuple(sorted([indiv[i][0], indiv[j][0]]))
                 if sim > best_sim.get(k, (0,))[0]:
-                    best_sim[k] = (sim, indiv[i][1][:24])
+                    best_sim[k] = (sim, indiv[i][1][:26])
     for (a_, b_), (sim, sample) in best_sim.items():
-        add_pair(a_, b_, round(sim * 40), f"似た投稿文（{round(sim * 100)}%「{sample}」）")
+        add_pair(a_, b_, round(sim * 45), f"長文投稿が酷似（{round(sim * 100)}%「{sample}」）")
 
-    # identical post text across accounts
+    # 同一長文の投稿（28文字以上・定型句除外）
     text_owners = defaultdict(set)
     for p in top_level:
         n = normalize_text_for_sim(p["text"])
-        if len(n) >= 10:
+        if len(n) >= 28 and not is_generic_phrase(n):
             text_owners[n].add(p["username"])
     for n, owners in text_owners.items():
         arr = sorted(o for o in owners if o in acc_map)
         if 2 <= len(arr) <= 8:
             for i in range(len(arr)):
                 for j in range(i + 1, len(arr)):
-                    add_pair(arr[i], arr[j], 40, "同一文面の投稿")
-    pairs = sorted([p for p in pair_scores.values() if p["score"] >= 25], key=lambda p: -p["score"])[:60]
+                    add_pair(arr[i], arr[j], 45, f"同一長文の投稿（{len(n)}文字）")
+
+    pairs = sorted([p for p in pair_scores.values() if p["score"] >= 35], key=lambda p: -p["score"])[:60]
     for p in pairs:
-        p["level"] = "高" if p["score"] >= 60 else "中"
+        p["level"] = "高" if p["score"] >= 65 else "中"
         for side in ("a", "b"):
             acc = acc_map.get(p[f"account_{side}"])
             p[f"followers_{side}"] = acc["followers"] if acc else None
@@ -683,12 +697,35 @@ def analyze(cfg: dict, log=print) -> dict:
                    for a in acc_rows if a["status"] in ("unavailable",) or a["last_error"]]
 
     # ---------------- runs & summary
-    runs = [dict(r) for r in conn.execute("SELECT * FROM runs ORDER BY id")]
-    for r in runs:
-        r.pop("notes", None)
+    raw_runs = [dict(r) for r in conn.execute("SELECT * FROM runs ORDER BY id")]
+    runs = []
+    last_engine = cfg.get("engine") or "auto"
+    for r in raw_runs:
+        notes_raw = r.pop("notes", None)
+        eng = None
+        if notes_raw:
+            try:
+                nd = json.loads(notes_raw)
+                if isinstance(nd, dict) and nd.get("engine"):
+                    eng = nd["engine"]
+            except Exception:
+                pass
+        if not eng:
+            m = re.search(r"collect\[([^\]]+)\]", r.get("mode") or "")
+            if m:
+                eng = m.group(1)
+            elif (r.get("mode") or "").startswith("collect"):
+                eng = "http"
+        r["engine"] = eng or "-"
+        if eng:
+            last_engine = eng
+        runs.append(r)
     live_runs = [r for r in runs if (r["mode"] or "").startswith("collect")]
+    snap_count_accounts = sum(len(v) for v in acc_snaps.values())
     snap_count_posts = sum(len(v) for v in post_snaps.values())
     multi_snap_posts = sum(1 for v in post_snaps.values() if len(_dedupe_snaps(v)) >= 2)
+    measured_vel_posts = sum(1 for p in post_rows if (p.get("velocity_mode") or "").startswith("実測"))
+    estimated_vel_posts = len(post_rows) - measured_vel_posts
 
     funnel_counts = Counter(f for a in acc_rows for f in a["funnels"])
     genre_counts = Counter(a["genre"] for a in acc_rows)
@@ -716,8 +753,14 @@ def analyze(cfg: dict, log=print) -> dict:
         "candidates_new": sum(1 for c in cand_rows if c["status"] == "new"),
         "runs": len(runs),
         "live_runs": len(live_runs),
+        "account_snapshots": snap_count_accounts,
         "post_snapshots": snap_count_posts,
+        "total_snapshots": snap_count_accounts + snap_count_posts,
         "posts_with_multiple_snapshots": multi_snap_posts,
+        "measured_velocity_posts": measured_vel_posts,
+        "estimated_velocity_posts": estimated_vel_posts,
+        "active_engine": last_engine,
+        "vendor_excluded": sum(1 for e in excl_rows if e["kind"] == "spam"),
         "topic_tagged_posts": topic_posts,
         "last_run": runs[-1] if runs else None,
         "last_live_run": live_runs[-1] if live_runs else None,
@@ -735,7 +778,7 @@ def analyze(cfg: dict, log=print) -> dict:
         "meta": {
             "title": "Threads Growth Radar",
             "generated_at": iso_now(),
-            "data_source": "公開ページ（threads.com の検索ページ・プロフィールページ）のHTML取得 ＋ インポートしたスキャンデータ",
+            "data_source": "公開ページ（threads.com 検索・プロフィール）の Playwright 実ブラウザ巡回 / HTTP 公開HTML取得 ＋ スナップショット蓄積",
             "views_note": "他人の投稿の閲覧数は公開ページに表示されないため、いいね・返信・リポスト・引用で評価しています。",
         },
         "summary": summary,

@@ -27,14 +27,19 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install Playwright and Chromium
+        run: |
+          pip install -r requirements.txt
+          playwright install --with-deps chromium
+
       - name: Collect, analyze and render
-        run: python3 run.py
+        run: python3 run.py --engine auto
 
       - name: Commit updated database and outputs
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f data/threads_radar.db output config.json
+          git add -f data/threads_radar.db output docs config.json
           git diff --cached --quiet || git commit -m "chore: update Threads radar $(date -u +'%Y-%m-%d %H:%M UTC')"
           git push
 

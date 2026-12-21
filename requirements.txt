@@ -1,2 +1,5 @@
-# 追加ライブラリは不要です（Python 3.10+ の標準ライブラリのみで動作します）。
-# このファイルは `pip install -r requirements.txt` の手順を共通化するためのものです。
+# Playwright ブラウザ巡回（--engine auto / playwright）を使う場合:
+#   pip install -r requirements.txt
+#   playwright install chromium
+# ※ --engine http は Python 3.10+ 標準ライブラリのみで動作します。
+playwright>=1.48.0
