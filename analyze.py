@@ -12,7 +12,8 @@ from pathlib import Path
 import db
 from common import (BASE_DIR, FUNNEL_ORDER, classify_genre, detect_other_places, detect_regions, fmt_jst,
                     iso_now, jaccard, median, normalize_text_for_sim, now_jst, parse_ts, percentile_ranks,
-                    is_affiliate_or_shortener_fp, is_generic_phrase, trigrams, url_fingerprint)
+                    is_affiliate_or_shortener_fp, is_generic_phrase, trigrams, url_fingerprint,
+                    classify_target_account)
 
 
 def _r(x, n=2):
@@ -97,6 +98,7 @@ def analyze(cfg: dict, log=print) -> dict:
     accounts, posts, acc_snaps, post_snaps, excluded = load_state(conn)
     low_thr = int(cfg.get("low_follower_threshold") or 1000)
     now = now_jst()
+    strict_focus = bool(cfg.get("require_regional_female_persona", False))
 
     # ---------------- posts
     post_rows = []
@@ -304,7 +306,33 @@ def analyze(cfg: dict, log=print) -> dict:
             "best_post_text": (best["text"] or "")[:80] if best else "",
             "low_follower": followers is not None and followers <= low_thr,
         }
+        if strict_focus:
+            cls = classify_target_account(
+                a.get("display_name"), a.get("bio"),
+                list(a["profile_tags"]) + [h for p in ap for h in (p.get("hashtags") or [])],
+                [{"text": p["text"], "topic": p["topic"], "hashtags": p.get("hashtags")} for p in ap])
+            row["persona_signals"] = cls["persona_signals"]
+            row["target_reason"] = cls["reason"]
+            row["region_source"] = cls["region_source"]
+            row["region_places"] = cls["places"]
+            row["is_target"] = bool(cls["target"])
+            if cls["region"]:
+                row["region"] = cls["region"]
+                row["regions"] = [cls["region"]]
         acc_rows.append(row)
+
+    focus_stats = {}
+    if strict_focus:
+        before_acc = len(acc_rows)
+        dropped = [r for r in acc_rows if not r.get("is_target")]
+        acc_rows = [r for r in acc_rows if r.get("is_target")]
+        keep_users = {r["username"] for r in acc_rows}
+        before_posts = len(post_rows)
+        post_rows = [p for p in post_rows if p["username"] in keep_users]
+        posts_by_acc = defaultdict(list, {u: v for u, v in posts_by_acc.items() if u in keep_users})
+        top_level = [p for p in post_rows if not p["is_reply"]] or post_rows
+        focus_stats = {"accounts_before_focus": before_acc, "accounts_dropped_by_focus": len(dropped),
+                       "posts_before_focus": before_posts}
 
     # automation suspicion (7 signals)
     for row in acc_rows:
@@ -528,29 +556,61 @@ def analyze(cfg: dict, log=print) -> dict:
 
     # ---------------- regions
     region_rows = []
-    for region in ["東京", "大阪", "名古屋", "福岡", "札幌", "その他", "不明"]:
-        accs = [a for a in acc_rows if a["region"] == region]
-        ps = [p for p in top_level if region in p["regions"]] if region not in ("その他", "不明") else []
-        if region == "その他":
-            ps = [p for p in top_level if not p["regions"] and detect_other_places(p["text"], p["topic"] or "")]
-        if not accs and not ps:
-            continue
-        topics = Counter(t for p in ps for t in p["tags"])
-        top_acc = sorted(accs, key=lambda a: -a["max_likes"])[:5]
-        places = Counter(pl for a in accs for pl in a["other_places"]) if region == "その他" else Counter()
-        region_rows.append({
-            "region": region,
-            "accounts": len(accs),
-            "posts_mentioning": len(ps),
-            "median_likes": _r(median([p["likes"] for p in ps]), 1) if ps else 0,
-            "max_likes": max([p["likes"] for p in ps] or [0]),
-            "low_follower_accounts": sum(1 for a in accs if a["low_follower"]),
-            "top_topics": [t for t, _ in topics.most_common(4)],
-            "places": [t for t, _ in places.most_common(6)],
-            "top_accounts": [{"username": a["username"], "followers": a["followers"], "max_likes": a["max_likes"],
-                              "genre": a["genre"]} for a in top_acc],
-            "funnels": dict(Counter(f for a in accs for f in a["funnels"]).most_common()),
-        })
+    if strict_focus:
+        region_names = []
+        for a in acc_rows:
+            if a["region"] not in region_names:
+                region_names.append(a["region"])
+        for region in region_names:
+            accs = [a for a in acc_rows if a["region"] == region]
+            ps = [p for p in post_rows if p["username"] in {a["username"] for a in accs}]
+            tl = [p for p in ps if not p["is_reply"]] or ps
+            topics = Counter(t for p in tl for t in p["tags"])
+            top_acc = sorted(accs, key=lambda a: -a["max_likes"])[:5]
+            hot = sorted(tl, key=lambda p: (-(p["likes"] or 0), -(p["engagement"] or 0)))[:5]
+            places = Counter(pl for a in accs for pl in a.get("region_places") or [])
+            region_rows.append({
+                "region": region,
+                "accounts": len(accs),
+                "posts": len(ps),
+                "posts_mentioning": len(ps),
+                "total_likes": sum(p["likes"] or 0 for p in tl),
+                "median_likes": _r(median([p["likes"] for p in tl]), 1) if tl else 0,
+                "max_likes": max([p["likes"] for p in tl] or [0]),
+                "low_follower_accounts": sum(1 for a in accs if a["low_follower"]),
+                "top_topics": [t for t, _ in topics.most_common(6)],
+                "places": [t for t, _ in places.most_common(6)],
+                "top_accounts": [{"username": a["username"], "followers": a["followers"], "max_likes": a["max_likes"],
+                                  "genre": a["genre"], "persona_signals": a.get("persona_signals", [])[:3]} for a in top_acc],
+                "hot_posts": [{"username": p["username"], "url": p["url"], "likes": p["likes"], "replies": p["replies"],
+                               "posted_at": p["posted_at"], "text": (p["text"] or "").replace("\n", " ")[:90]} for p in hot],
+                "funnels": dict(Counter(f for a in accs for f in a["funnels"]).most_common()),
+            })
+        region_rows.sort(key=lambda r: (-r["accounts"], -r["posts"], r["region"]))
+    else:
+        for region in ["東京", "大阪", "名古屋", "福岡", "札幌", "その他", "不明"]:
+            accs = [a for a in acc_rows if a["region"] == region]
+            ps = [p for p in top_level if region in p["regions"]] if region not in ("その他", "不明") else []
+            if region == "その他":
+                ps = [p for p in top_level if not p["regions"] and detect_other_places(p["text"], p["topic"] or "")]
+            if not accs and not ps:
+                continue
+            topics = Counter(t for p in ps for t in p["tags"])
+            top_acc = sorted(accs, key=lambda a: -a["max_likes"])[:5]
+            places = Counter(pl for a in accs for pl in a["other_places"]) if region == "その他" else Counter()
+            region_rows.append({
+                "region": region,
+                "accounts": len(accs),
+                "posts_mentioning": len(ps),
+                "median_likes": _r(median([p["likes"] for p in ps]), 1) if ps else 0,
+                "max_likes": max([p["likes"] for p in ps] or [0]),
+                "low_follower_accounts": sum(1 for a in accs if a["low_follower"]),
+                "top_topics": [t for t, _ in topics.most_common(4)],
+                "places": [t for t, _ in places.most_common(6)],
+                "top_accounts": [{"username": a["username"], "followers": a["followers"], "max_likes": a["max_likes"],
+                                  "genre": a["genre"]} for a in top_acc],
+                "funnels": dict(Counter(f for a in accs for f in a["funnels"]).most_common()),
+            })
 
     # ---------------- same-operator suspicion (厳格化: 短文・定型文の誤一致を排除)
     pair_scores = {}
@@ -761,6 +821,9 @@ def analyze(cfg: dict, log=print) -> dict:
         "estimated_velocity_posts": estimated_vel_posts,
         "active_engine": last_engine,
         "vendor_excluded": sum(1 for e in excl_rows if e["kind"] == "spam"),
+        "offtarget_excluded": sum(1 for e in excl_rows if e["kind"] == "offtarget"),
+        "strict_focus": strict_focus,
+        "region_breakdown": [{"region": r["region"], "accounts": r["accounts"], "posts": r.get("posts", r.get("posts_mentioning", 0))} for r in region_rows],
         "topic_tagged_posts": topic_posts,
         "last_run": runs[-1] if runs else None,
         "last_live_run": live_runs[-1] if live_runs else None,
@@ -780,6 +843,8 @@ def analyze(cfg: dict, log=print) -> dict:
             "generated_at": iso_now(),
             "data_source": "公開ページ（threads.com 検索・プロフィール）の Playwright 実ブラウザ巡回 / HTTP 公開HTML取得 ＋ スナップショット蓄積",
             "views_note": "他人の投稿の閲覧数は公開ページに表示されないため、いいね・返信・リポスト・引用で評価しています。",
+            "focus": "地域別 女の子・ネカマアカウント分析" if strict_focus else "",
+            "strict_focus": strict_focus,
         },
         "summary": summary,
         "tags": tag_rows,
@@ -793,6 +858,7 @@ def analyze(cfg: dict, log=print) -> dict:
         "low_follower_growth_accounts": low_growth,
         "automation_top": automation_top,
         "regions": region_rows,
+        "focus_stats": focus_stats,
         "pairs": pairs,
         "clusters": clusters,
         "candidates": cand_rows,

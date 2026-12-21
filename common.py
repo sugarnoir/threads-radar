@@ -404,6 +404,7 @@ UNDERAGE_PATTERNS = [
     (r"(?<![0-9])1[3-7]s*(?:歳|才|yo|y/o)(?![0-9])", "13〜17歳の年齢明記"),
     (r"(?:年齢|年|歳|才)[:：\s]{0,2}1[3-7](?![0-9])", "13〜17歳の年齢明記"),
     (r"(?<![0-9])(?:09|10|11|12|13)(?:line|世代|生まれ|年産)(?![0-9])", "未成年世代明記"),
+    (r"10代後半", "10代後半（17歳の可能性）"),
 ]
 _UNDERAGE_NEG = re.compile(
     r"(?:未成年|18歳未満|高校生|中学生|JK|JC|学生)(?:の方|者)?(?:は|も)?(?:お断り|禁止|NG|ng|不可|ダメ|だめ|ご遠慮|無理|NGです)"
@@ -635,3 +636,309 @@ def url_fingerprint(raw: str) -> str | None:
     path = (u.path or "").rstrip("/")
     # Instagram/X のプロフィールリンクはパスまで含めて同一判定
     return (host + path).lower()
+
+from collections import Counter
+# ---------------------------------------------------------------- 地域 × 女の子/ネカマ ペルソナ判定
+# 対象: 「地域ごとの女の子・ネカマアカウント」の投稿のみ。
+#   1) 未成年明記 → 除外（既存の自動除外を維持）
+#   2) 男性アカウント → 対象外（男性アカウント）
+#   3) 企業・店舗・イベント・情報発信/業者 → 対象外（企業・店舗・イベント）
+#   4) 女の子/ネカマとしての発信シグナルなし → 対象外（女の子/ネカマ文脈なし）
+#   5) 地域が特定できない → 対象外（地域不明）
+
+PREFECTURE_PLACES = {
+    "北海道": ["北海道", "札幌", "すすきの", "函館", "旭川"],
+    "青森": ["青森", "八戸", "弘前"],
+    "岩手": ["岩手", "盛岡"],
+    "宮城": ["宮城", "仙台", "国分町"],
+    "秋田": ["秋田"],
+    "山形": ["山形"],
+    "福島": ["福島", "郡山", "いわき"],
+    "茨城": ["茨城", "水戸", "つくば"],
+    "栃木": ["栃木", "宇都宮"],
+    "群馬": ["群馬", "前橋", "高崎"],
+    "埼玉": ["埼玉", "大宮", "川越", "所沢", "越谷"],
+    "千葉": ["千葉", "船橋", "柏", "松戸", "舞浜"],
+    "東京": ["東京", "都内", "新宿", "渋谷", "池袋", "歌舞伎町", "港区", "品川", "上野", "秋葉原", "吉祥寺",
+             "立川", "八王子", "町田", "六本木", "中野", "恵比寿", "目黒", "五反田", "錦糸町", "北千住", "高円寺",
+             "下北沢", "赤羽", "蒲田", "銀座", "浅草", "tokyo", "Tokyo", "TOKYO"],
+    "神奈川": ["神奈川", "横浜", "川崎", "相模原", "湘南", "藤沢", "野毛", "関内", "桜木町", "横須賀", "厚木", "sagamihara", "Sagamihara", "yokohama", "横浜市"],
+    "新潟": ["新潟"],
+    "富山": ["富山"],
+    "石川": ["石川県", "金沢"],
+    "福井": ["福井"],
+    "山梨": ["山梨", "甲府"],
+    "長野": ["長野", "松本", "信州"],
+    "岐阜": ["岐阜"],
+    "静岡": ["静岡", "浜松", "沼津"],
+    "愛知": ["愛知", "名古屋", "栄", "金山", "nagoya"],
+    "三重": ["三重", "四日市"],
+    "滋賀": ["滋賀", "大津"],
+    "京都": ["京都", "河原町", "祇園", "kyoto"],
+    "大阪": ["大阪", "梅田", "難波", "なんば", "心斎橋", "天王寺", "京橋", "北新地", "日本橋", "osaka", "Osaka"],
+    "兵庫": ["兵庫", "神戸", "三宮", "姫路", "尼崎", "西宮", "加古川"],
+    "奈良": ["奈良"],
+    "和歌山": ["和歌山"],
+    "鳥取": ["鳥取"],
+    "島根": ["島根", "松江"],
+    "岡山": ["岡山", "倉敷"],
+    "広島": ["広島", "福山"],
+    "山口": ["山口県", "下関"],
+    "徳島": ["徳島"],
+    "香川": ["香川", "高松"],
+    "愛媛": ["愛媛", "松山"],
+    "高知": ["高知"],
+    "福岡": ["福岡", "博多", "天神", "小倉", "北九州", "久留米", "中洲", "fukuoka"],
+    "佐賀": ["佐賀"],
+    "長崎": ["長崎", "佐世保"],
+    "熊本": ["熊本"],
+    "大分": ["大分", "別府"],
+    "宮崎": ["宮崎"],
+    "鹿児島": ["鹿児島", "天文館"],
+    "沖縄": ["沖縄", "那覇", "国際通り"],
+}
+REGION_AREAS = {
+    "東北": ["東北"], "関東": ["関東"], "関西": ["関西"], "東海": ["東海地方", "tokai", "東海在住", "東海住み"],
+    "九州": ["九州"], "北陸": ["北陸"], "四国": ["四国"], "地方": [],
+}
+# 地名の直後にこれが続く場合は「旅行・遠征・出身」なので居住地とみなさない
+_PLACE_TRAVEL_AFTER = re.compile(r"^(?:旅行|遠征|出張|観光|ライブ|参戦|旅行中|遠征中|に行|へ行|行った|行ってき|行きたい|に遊びに|まで行|出身)")
+_PLACE_TRAVEL_BEFORE = re.compile(r"(?:\bin\s?|ＩＮ\s?|【)$", re.I)
+
+# 男性アカウント
+MALE_PATTERNS = [
+    r"裏垢男子|裏アカ男子|うらあか男子|ウラアカ男子",
+    r"🚹",
+    r"男です|男性です|男だよ|男だぞ|男だけど|男なんで|男ですが|男ですよ|リアルで?🚹|リアルは男|中身は男|おじさんです|おっさんです",
+    r"(?<![0-9０-９])[0-9０-９]{2}\s*(?:歳|才)\s*(?:の)?\s*(?:男|男性)",
+    r"(?<![女病])男子です|(?<![女病])男子だよ|(?<![女])男子(?:ですが|なんで)",
+    r"彼女(?:を)?(?:募集|募|ほしい|欲しい|ほしぃ|ほしー|募集中|探して|探し|が欲しい|がほしい|作)",
+    r"イケメンです|イケメンだよ|既婚男性|パパ活男子|独身男性|童貞|イケオジ|アラサー男子|アラフォー男子",
+    r"(?<![一-龥ぁ-んァ-ン])俺(?![一-龥])|オレ|おれ(?:は|が|の|も)|僕(?:は|が|の|も)|ぼく(?:は|が|の)|ボク",
+    r"パパです|パパ垢|パパ活男子|父親です|(?<!丈)夫です|旦那です",
+    r"おじさんです|おじさんだよ|おっさんです|ジジイ|アラフォー男|アラサー男(?!子)|おじ把握|アラフィフ男",
+    r"(?:男|男性)(?:の方)?(?:でも|も)?(?:イルミ|だぞ|だけど|です|っす)",
+    r"\[(?:M|男)\]|【(?:M|男)】|\((?:M|男)\)|（(?:M|男)）",
+]
+# 「女性を募集」「女の子と〜」など男性側の募集
+MALE_SEEKING_PATTERNS = [
+    r"(?:女性|女の子|女子|女)(?:の方)?(?:と|を)?\s*(?:\d+名|一名|1名)?\s*(?:募集|通話したい|話したい|繋がりたい|つながりたい|会いたい|遊びたい)",
+    r"(?:女性|女の子|女子)(?:の方)?(?:限定|のみ)(?![ぁ-んァ-ン一-龥])",
+]
+
+# 企業・店舗・イベント・運営・情報発信
+BUSINESS_PATTERNS = [
+    r"公式|オフィシャル|official",
+    r"販売中|minne|ミンネ|オーダー受付|オーダー受け付け|ハンドメイド販売|BASEにて|メルカリ出品",
+    r"店舗|営業時間|定休日|ご来店|来店|当店|お店の|系列店|スタッフ募集|求人|採用|バイト募集|アルバイト募集|キャスト募集|女の子募集",
+    r"株式会社|有限会社|合同会社|\bInc\b|co\.,?\s?ltd",
+    r"イベント主催|主催|運営アカウント|運営して|グループチャットの運営|交流会を開催|飲み会を|毎週開催|開催しています|開催してます|開催中です",
+    r"カフェ会|飲み会主催|街コン|婚活パーティー|交流パーティー|異業種交流",
+    r"ご予約|予約はこちら|予約は↓|お申込みはこちら|詳細確認|詳細はプロフィール|お問い合わせ",
+    r"発信中|発信して|情報を発信|恋愛テク|恋愛術|攻略法|ノウハウ|男性心理|占い師|鑑定|コンサル|講座|スクール",
+    r"(?<![A-Za-z])(?:ad|PR)(?![A-Za-z])|【PR】|プロモーション",
+    r"サーバーです|Discordサーバー|メンタルサーバー",
+    r"愚痴聞き屋|話し相手サービス|傾聴サービス",
+]
+
+# 女の子 / ネカマ ペルソナ
+PERSONA_STRONG = [
+    (r"裏垢女子|裏アカ女子|うらあか女子|ウラアカ女子|裏垢女|裏アカ女", "裏垢女子"),
+    (r"ネカマ", "ネカマ"),
+    (r"女の子|おんなのこ", "女の子"),
+    (r"女子大生|(?<![A-Za-z])JD(?![A-Za-z0-9])|(?<![A-Za-z])OL(?![A-Za-z])|ギャル女子|メンヘラ女子|アラサー女子|アラフォー女子|低身長女子|バイク女子|腐女子|猫女子",
+     "女子属性"),
+    (r"(?<![男])女子(?![高校生校バ])", "女子"),
+    (r"♀|🚺|\[(?:F|女)\]|【(?:F|女)】|\((?:F|女)\)|（(?:F|女)）", "女性記号"),
+    (r"(?<![子男])(?:女|女性)です|(?<![子男])女だよ|(?<![子男])女だけど|女のわたし|女の私", "女性明記"),
+    (r"[0-9０-９]{2}\s*(?:歳|才)\s*(?:の)?\s*(?:女性|女)", "年齢+女性"),
+    (r"彼氏(?:を)?(?:募集|ほしい|欲しい|ほしぃ|募集中|探して|探し|が欲しい|がほしい|作|つく|い(?:ます|る|た))", "彼氏募集/彼氏あり"),
+    (r"パパ活女子|援助してくれる|スポンサー(?:募集|さん募集)", "パパ活/援助系"),
+    (r"わたし|あたし|あたち", "女性一人称"),
+    (r"主婦|シンママ|シングルマザー|ママです|子持ちの?ママ", "女性の立場"),
+]
+# 女性を表す絵文字（ZWJ + ♀）。単独では弱いので補助扱い
+FEMALE_EMOJI_RE = re.compile("\u200d\u2640")
+# 女性ペルソナらしい投稿スタイル（補助）
+PERSONA_STYLE = [
+    (r"🥺|🎀|💗|🩷|🐰|🍒|🫶|🍼|🧸|❤|💕|💋", "女性的な絵文字"),
+    (r"甘えたい|甘えん坊|構って|かまって|寂しがり|さみしがり", "甘え・構って系"),
+    (r"依存先募集|依存先探|共依存(?:相手)?募集|メンヘラ|病み垢", "依存・メンヘラ・病み垢"),
+    (r"元カレ|元彼|旦那|イケメン(?:と|が|な人)|イケボ", "恋愛相手（男性）への言及"),
+    (r"(?<![私自])私(?![立物事])", "私"),
+]
+
+
+def _first_match(patterns, text):
+    for p in patterns:
+        if isinstance(p, tuple):
+            p = p[0]
+        m = re.search(p, text)
+        if m:
+            return m.group(0)
+    return None
+
+
+def detect_male(*texts: str) -> str | None:
+    joined = " ".join(t for t in texts if t)
+    # 「彼女募集」等は明確
+    hit = _first_match(MALE_PATTERNS, joined)
+    if hit:
+        return hit
+    return _first_match(MALE_SEEKING_PATTERNS, joined)
+
+
+def detect_business(*texts: str) -> str | None:
+    joined = " ".join(t for t in texts if t)
+    return _first_match(BUSINESS_PATTERNS, joined)
+
+
+def persona_signals(text: str) -> tuple[list[str], list[str]]:
+    strong, style = [], []
+    for pat, label in PERSONA_STRONG:
+        if re.search(pat, text):
+            strong.append(label)
+    for pat, label in PERSONA_STYLE:
+        if re.search(pat, text):
+            style.append(label)
+    return strong, style
+
+
+_SELF_AFTER = re.compile(r"^(?:です|だよ|在住|住み|住まい|民|在住です|の人|出身ではない|在住中|に住んで|住んで|在住。|周辺|近辺|あたり|らへん|方面)")
+_SELF_BEFORE = re.compile(r"(?:住み|在住|住まい)[:：\s]*$")
+_LOCAL_CTX = re.compile(r"(?:で|の)(?:誰か|だれか|行ける|会える|遊べる|遊ぼ|飲も|飲める|話せる|通话|通話|飲み|ご飯|ランチ|カフェ|人|方)")
+
+
+def _place_hits(text: str, require_self: bool = False) -> list[tuple[int, str, str]]:
+    hits = []
+    if not text:
+        return hits
+    table = list(PREFECTURE_PLACES.items()) + [(k, v) for k, v in REGION_AREAS.items() if v]
+    for pref, places in table:
+        for pl in places:
+            start = 0
+            while True:
+                i = text.find(pl, start)
+                if i < 0:
+                    break
+                start = i + len(pl)
+                after = text[start:start + 6]
+                before = text[max(0, i - 3):i]
+                if _PLACE_TRAVEL_AFTER.search(after) or _PLACE_TRAVEL_BEFORE.search(before):
+                    continue
+                # 「日本橋」は大阪/東京両方あるが、単独では判定しない
+                if pl == "日本橋":
+                    continue
+                # 「大阪城」「東京駅」「名古屋弁」など地名を含む固有名詞は居住地ではない
+                if text[start:start + 1] in ("城", "駅", "弁", "湾", "港", "タワー", "ドーム", "マラソン", "スカイ"):
+                    continue
+                if require_self:
+                    around_after = text[start:start + 8]
+                    if not (_SELF_AFTER.search(around_after) or _SELF_BEFORE.search(before) or _LOCAL_CTX.search(around_after)
+                            or re.search(r"(?:近く|付近)$", around_after)):
+                        continue
+                hits.append((i, pref, pl))
+    return hits
+
+
+def detect_account_region(profile_text: str, post_texts: list[str], found_by: list[str] | None = None) -> tuple[str | None, list[str], str]:
+    """アカウントの地域を判定。(主地域, 検出した地名, 根拠) を返す。"""
+    ph = _place_hits(profile_text or "")
+    if ph:
+        order = []
+        for _, pref, pl in sorted(ph):
+            if pref not in order:
+                order.append(pref)
+        places = []
+        for _, _, pl in sorted(ph):
+            if pl not in places:
+                places.append(pl)
+        return order[0], places, "プロフィール"
+    cnt = Counter()
+    place_cnt = Counter()
+    for t in post_texts or []:
+        seen = set()
+        for _, pref, pl in _place_hits(t or "", require_self=True):
+            place_cnt[pl] += 1
+            if pref not in seen:
+                cnt[pref] += 1
+                seen.add(pref)
+    if cnt:
+        pref = cnt.most_common(1)[0][0]
+        return pref, [p for p, _ in place_cnt.most_common(5)], "投稿・ハッシュタグ"
+    return None, [], ""
+
+
+def classify_target_account(display_name: str, bio: str, profile_tags: list[str] | None, posts: list[dict] | None,
+                            found_by: list[str] | None = None) -> dict:
+    """地域 × 女の子/ネカマ ペルソナの対象判定。
+    posts: [{"text":..., "topic":..., "hashtags":[...]}]
+    戻り値: {"target": bool, "reason": str, "region": str|None, "places": [...], "region_source": str,
+             "persona_signals": [...], "underage": str|None}
+    """
+    profile_tags = profile_tags or []
+    posts = posts or []
+    post_texts = []
+    for p in posts:
+        parts = [p.get("text") or "", p.get("topic") or ""]
+        hs = p.get("hashtags") or []
+        if isinstance(hs, str):
+            hs = [hs]
+        parts += ["#" + h for h in hs]
+        post_texts.append(" ".join(x for x in parts if x))
+    profile_text = " ".join([display_name or "", bio or "", " ".join(profile_tags)])
+    all_text = profile_text + " " + " ".join(post_texts)
+
+    under = detect_underage(profile_text, " ".join(post_texts))
+    region, places, rsrc = detect_account_region(profile_text, post_texts, found_by)
+    strong, style = persona_signals(all_text)
+    medium = style
+    fem_emoji = len(FEMALE_EMOJI_RE.findall(all_text))
+    res = {"target": False, "reason": "", "region": region, "places": places, "region_source": rsrc,
+           "persona_signals": strong + (["女性絵文字"] if fem_emoji else []) + style, "underage": under}
+    if under:
+        res["reason"] = f"未成年明記（{under}）"
+        return res
+    male = detect_male(profile_text) or detect_male(" ".join(post_texts))
+    # 強い女性ペルソナ表記（裏垢女子など）が名前/bioにある場合でも、男性明記があれば男性優先
+    if male:
+        res["reason"] = f"対象外（男性アカウント：「{male[:16]}」）"
+        return res
+    biz = detect_business(profile_text)
+    if biz:
+        res["reason"] = f"対象外（企業・店舗・イベント：「{biz[:16]}」）"
+        return res
+    spam = detect_vendor_spam(profile_text, " ".join(post_texts[:5]))
+    if spam:
+        res["reason"] = f"対象外（業者・スパム：{spam}）"
+        return res
+    persona_ok = bool(strong) or (fem_emoji >= 1 and len(style) >= 1)
+    if not persona_ok:
+        res["reason"] = "対象外（女の子/ネカマ文脈なし）"
+        return res
+    if not region:
+        res["reason"] = "対象外（地域不明）"
+        return res
+    res["target"] = True
+    res["reason"] = "対象（" + region + "・" + "・".join((strong or (["女性絵文字"] if fem_emoji else []) + style)[:3]) + "）"
+    return res
+
+
+
+def classify_search_post(text: str, keyword: str | None = None) -> dict:
+    """検索結果の投稿（プロフィール未取得）について、候補として残す価値があるかを判定。
+    男性・業者の投稿者は候補にしない。女の子/ネカマ文脈が投稿か検索語にあれば候補。"""
+    t = text or ""
+    if detect_underage(t):
+        return {"ok": False, "reason": "未成年明記"}
+    male = detect_male(t)
+    if male:
+        return {"ok": False, "reason": f"対象外（男性アカウント：「{male[:16]}」）"}
+    if detect_vendor_spam(t):
+        return {"ok": False, "reason": "対象外（業者・スパム）"}
+    strong, style = persona_signals(t)
+    kw_strong, _ = persona_signals(keyword or "")
+    fem = bool(FEMALE_EMOJI_RE.search(t))
+    if strong or kw_strong or (fem and style):
+        return {"ok": True, "reason": ""}
+    return {"ok": False, "reason": "対象外（女の子/ネカマ文脈なし）"}

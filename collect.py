@@ -19,6 +19,9 @@ from pathlib import Path
 
 import db
 from common import (
+    classify_search_post,
+    _place_hits,
+    classify_target_account,
     BROWSER_UA,
     HASHTAG_RE,
     URL_RE,
@@ -352,6 +355,24 @@ class PlaywrightFetcher:
         return prof, final_url
 
 
+def _persona_fallback_terms(kw: str) -> list[str]:
+    """複合キーワードから地域語を除いたペルソナ語（検索でヒットしやすい語）を返す。"""
+    parts = [p for p in re.split(r"[\s　]+", kw) if p]
+    persona = [p for p in parts if not _place_hits(p)]
+    out = []
+    for p in persona:
+        if p in ("女子",):
+            continue
+        out.append(p)
+    joined = "".join(persona)
+    if joined and joined not in out and len(persona) > 1:
+        out.append(joined)
+    pref = [p for p in out if re.search(r"裏垢女子|裏アカ女子|彼氏募集|メンヘラ女子", p)]
+    # 性別が分からない語（寝落ち通話・通話募集・寂しい等）は女の子ペルソナ語に置き換える
+    res = pref if pref else ["裏垢女子", "彼氏募集"]
+    return res[:2]
+
+
 def sync_config_lists(conn, cfg: dict) -> None:
     """config の seed_accounts / excluded_accounts を DB に反映。"""
     for u in cfg.get("seed_accounts") or []:
@@ -396,7 +417,7 @@ def _select_keywords(conn, cfg: dict, limit: int | None) -> list[str]:
     if not keywords:
         return []
     max_kw = int(cfg.get("max_search_keywords_per_run") or len(keywords))
-    if limit is not None:
+    if limit is not None and not cfg.get("_keywords_override"):
         max_kw = max(1, min(len(keywords), max_kw, 4 if limit >= 10 else 3))
     else:
         max_kw = min(len(keywords), max_kw)
@@ -487,6 +508,21 @@ def collect(cfg: dict, limit: int | None = None, engine: str | None = None, log=
                         stats["failures"].append(f"検索「{kw}」: {e}")
                         log(f"  [検索] {kw}: 取得失敗 ({e})")
                         continue
+                if not posts and cfg.get("require_regional_female_persona", False) and re.search(r"[\s　]", kw):
+                    # 地域×ペルソナの複合キーワードで結果が返らない場合、ペルソナ側の語だけで再検索し、地域はプロフィール/投稿から判定する
+                    for sub in _persona_fallback_terms(kw):
+                        try:
+                            if pw_fetcher is not None:
+                                posts, _ = pw_fetcher.fetch_search(search_url(sub, serp), kw)
+                            else:
+                                h, _ = http_fetcher.get(search_url(sub, serp))
+                                posts = parse_search_page(h, kw)
+                        except Exception:
+                            posts = None
+                        if posts:
+                            via = f"{via}+fallback:{sub}"
+                            log(f"  [検索] {kw}: 複合語で0件のため「{sub}」で再検索 → {len(posts)}件")
+                            break
                 if not posts:
                     db.log_fetch(conn, run_id, "search", f"{kw} [{serp}]", False, "検索結果の投稿データなし")
                     log(f"  [検索] {kw}: 結果0件（またはデータなし）")
@@ -513,6 +549,11 @@ def collect(cfg: dict, limit: int | None = None, engine: str | None = None, log=
                                             "excluded", f"投稿文に{spam}", captured)
                         stats["vendor_excluded"] += 1
                         continue
+                    if cfg.get("require_regional_female_persona", False) and db.get_account(conn, author) is None:
+                        chk = classify_search_post(p.get("text") or "", kw)
+                        if not chk["ok"]:
+                            stats["offtarget_search_skipped"] = stats.get("offtarget_search_skipped", 0) + 1
+                            continue
                     _save_post(conn, run_id, p, captured, f"search:{via}")
                     stats["posts_saved"] += 1
                     if db.get_account(conn, author) is None:
@@ -534,7 +575,13 @@ def collect(cfg: dict, limit: int | None = None, engine: str | None = None, log=
             "ORDER BY COALESCE(last_fetched_at,'') ASC, username ASC")]
         tracked = [u for u in tracked if not db.is_excluded(conn, u)]
         targets = tracked[:cap]
-        if cfg.get("discover_new_accounts", True):
+        if cfg.get("require_regional_female_persona", False) and cfg.get("discover_new_accounts", True):
+            # 対象を絞った運用では、新規候補（地域×女の子/ネカマ検索で発見）を優先して巡回する
+            fresh = [r["username"] for r in conn.execute(
+                "SELECT username FROM candidates WHERE status='new' ORDER BY last_seen DESC, hits DESC")]
+            fresh = [u for u in fresh if u not in tracked and not db.is_excluded(conn, u)]
+            targets = fresh[:cap] + [u for u in tracked if u not in fresh][:max(0, cap - len(fresh[:cap]))]
+        elif cfg.get("discover_new_accounts", True):
             room = max(0, cap - len(targets)) if limit is None else max(0, limit - len(targets))
             room = min(room, int(cfg.get("max_discovered_profiles_per_run") or 0)) if limit is None else room
             new_cands = [r["username"] for r in conn.execute(
@@ -789,6 +836,59 @@ def import_json(cfg: dict, path: str | Path, log=print) -> dict:
                   underage_excluded=res["skipped_underage"], notes=json.dumps(res, ensure_ascii=False))
     conn.close()
     log(f"  インポート完了: アカウント{res['accounts']}件 / 投稿{res['posts']}件 / 除外登録{res['excluded']}件")
+    return res
+
+
+def apply_target_filter(conn, cfg: dict, log=print) -> dict:
+    """地域 × 女の子/ネカマ ペルソナの厳格フィルタ。
+    対象外アカウントは exclusions(kind='offtarget') に理由付きで登録し、ダッシュボードから外す。
+    以前 offtarget で除外されたアカウントが再判定で対象になった場合は自動で復帰する。
+    未成年・業者・手動・設定ファイルによる除外は変更しない。"""
+    res = {"checked": 0, "kept": 0, "excluded": 0, "restored": 0, "reasons": {}, "kept_accounts": []}
+    if not cfg.get("require_regional_female_persona", False):
+        return res
+    excl = {r["username"]: dict(r) for r in conn.execute("SELECT * FROM exclusions WHERE active=1")}
+    for a in conn.execute("SELECT * FROM accounts").fetchall():
+        u = a["username"]
+        e = excl.get(u)
+        if e and e.get("kind") != "offtarget":
+            continue
+        posts = [{"text": p["text"], "topic": p["topic"], "hashtags": db.jload(p["hashtags"]) or []}
+                 for p in conn.execute("SELECT text, topic, hashtags FROM posts WHERE username=?", (u,))]
+        r = classify_target_account(a["display_name"], a["bio"], db.jload(a["profile_tags"]) or [], posts)
+        res["checked"] += 1
+        if r["underage"] and cfg.get("auto_exclude_underage", True):
+            db.exclude(conn, u, f"{r['underage']}のため自動除外", "underage")
+            res["excluded"] += 1
+            continue
+        if r["target"]:
+            if e and e.get("kind") == "offtarget":
+                conn.execute("UPDATE exclusions SET active=0 WHERE username=?", (u,))
+                conn.execute("UPDATE accounts SET status='active', tracked=1 WHERE username=?", (u,))
+                conn.execute("UPDATE candidates SET status='promoted' WHERE username=? AND status='excluded'", (u,))
+                res["restored"] += 1
+            res["kept"] += 1
+            res["kept_accounts"].append((u, r["region"], r["reason"]))
+        else:
+            reason = r["reason"]
+            if a["status"] == "unavailable" and not (a["bio"] or posts):
+                reason = "対象外（プロフィール取得不可）"
+            if not e or e.get("reason") != reason:
+                db.exclude(conn, u, reason, "offtarget")
+            if not e:
+                res["excluded"] += 1
+            key = reason.split(":")[0].split("（")[0] + ("（" + reason.split("（")[1].split("：")[0].rstrip("）") + "）" if "（" in reason else "")
+            res["reasons"][key] = res["reasons"].get(key, 0) + 1
+            conn.execute("UPDATE candidates SET status='excluded', reason=? WHERE username=?", (reason, u))
+    # 検索結果だけで見つかった投稿者（アカウント未登録）のうち対象外のものは候補から外す
+    for c in conn.execute("SELECT username, sample_text, found_by FROM candidates WHERE status='new'").fetchall():
+        if c["username"] in excl or db.get_account(conn, c["username"]) is not None:
+            continue
+        chk = classify_search_post(c["sample_text"] or "", c["found_by"])
+        if not chk["ok"]:
+            conn.execute("UPDATE candidates SET status='excluded', reason=? WHERE username=?", (chk["reason"], c["username"]))
+    conn.commit()
+    log(f"  対象フィルタ（地域×女の子/ネカマ）: 判定{res['checked']}件 / 対象{res['kept']}件 / 新規除外{res['excluded']}件 / 復帰{res['restored']}件")
     return res
 
 

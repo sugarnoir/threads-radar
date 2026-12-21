@@ -23,7 +23,7 @@ from pathlib import Path
 
 import db
 from analyze import analyze
-from collect import collect, import_json, refresh_account_labels, sync_config_lists
+from collect import apply_target_filter, collect, import_json, refresh_account_labels, sync_config_lists
 from common import load_config, norm_username, save_config
 from render import render
 
@@ -101,6 +101,7 @@ def main(argv=None) -> int:
     ap.add_argument("--restore", metavar="@USERNAME", help="除外を解除")
     ap.add_argument("--import-json", metavar="PATH", help="既存スキャンJSONを取り込む")
     ap.add_argument("--list", action="store_true", help="登録・除外アカウントを表示")
+    ap.add_argument("--keywords", default=None, help="今回だけ検索するキーワード（カンマ区切り）")
     ap.add_argument("--no-render-after-edit", action="store_true", help="追加/除外/復元後に再分析しない")
     args = ap.parse_args(argv)
 
@@ -130,6 +131,17 @@ def main(argv=None) -> int:
         if args.no_render_after_edit:
             return rc
 
+    if args.keywords:
+        cfg["keywords"] = [k.strip() for k in args.keywords.split(",") if k.strip()]
+        cfg["_keywords_override"] = True
+        cfg["keyword_rotation"] = False
+
+    if cfg.get("require_regional_female_persona", False):
+        conn = db.connect(db.db_path_from_config(cfg))
+        print("[対象フィルタ] 収集前チェック")
+        apply_target_filter(conn, cfg)
+        conn.close()
+
     if not args.skip_collect and not args.import_json and not edit:
         print("[1/3] 収集（公開ページ）")
         try:
@@ -150,6 +162,10 @@ def main(argv=None) -> int:
     print("[2/3] 分析")
     conn = db.connect(db.db_path_from_config(cfg))
     refresh_account_labels(conn)
+    if cfg.get("require_regional_female_persona", False):
+        fr = apply_target_filter(conn, cfg)
+        if fr.get("reasons"):
+            print("  対象外の内訳: " + ", ".join(f"{k} {v}件" for k, v in sorted(fr["reasons"].items(), key=lambda x: -x[1])))
     conn.close()
     a = analyze(cfg)
     print("[3/3] CSV / HTML 出力")

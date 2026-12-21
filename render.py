@@ -67,7 +67,7 @@ HTML = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>Threads Growth Radar</title>
+<title>Threads Growth Radar｜地域別 女の子・ネカマアカウント分析</title>
 <style>
 :root{--bg:#f6f7fb;--panel:#fff;--text:#1d2233;--muted:#6b7280;--line:#e3e6ef;--accent:#6d5dfc;--accent2:#eef0ff;--chip:#f0f2f8;--good:#0f9d6e;--warn:#d97706;--bad:#dc2626;--shadow:0 1px 3px rgba(20,20,50,.08)}
 html[data-theme=dark]{--bg:#0f1117;--panel:#171a23;--text:#e7e9f0;--muted:#9aa1b2;--line:#2a2f3d;--accent:#8b7dff;--accent2:#232544;--chip:#222634;--shadow:none}
@@ -122,16 +122,16 @@ h3.sec{margin:18px 0 8px;font-size:16px}
 </head>
 <body>
 <header><div class="hwrap">
-<div class="brand"><h1>Threads Growth Radar</h1><span class="sub" id="meta"></span><span class="spacer"></span>
+<div class="brand"><h1>Threads Growth Radar</h1><span class="chip" id="focusChip" style="margin-left:8px">地域別 女の子・ネカマアカウント分析</span><span class="sub" id="meta"></span><span class="spacer"></span>
 <button id="themeBtn" title="表示テーマ切替">🌓 テーマ</button></div>
 <nav id="tabs"></nav>
 </div></header>
 <main id="main"></main>
-<footer>公開ページから取得したデータをもとに作成。閲覧数（インプレッション）は他人の投稿では公開されないため、いいね・返信・リポストで評価しています。未成年を明記したアカウントは自動除外しています。</footer>
+<footer>公開ページから取得したデータをもとに作成。閲覧数（インプレッション）は他人の投稿では公開されないため、いいね・返信・リポストで評価しています。未成年を明記したアカウントは自動除外しています。表示対象は「地域が特定でき、女の子・ネカマとして発信しているアカウント」の投稿のみです（男性・企業/店舗/イベント・地域不明などは対象外として除外）。</footer>
 <script id="radar-data" type="application/json">__DATA__</script>
 <script>
 const D = JSON.parse(document.getElementById('radar-data').textContent);
-const TABS = [["summary","概要"],["tags","タグ"],["posts","投稿"],["accounts","垢"],["regions","地域"],["links","つながり"],["cands","候補・除外"],["guide","解説"]];
+const TABS = [["summary","概要"],["tags","タグ"],["posts","投稿"],["accounts","垢"],["regions","地域別"],["links","つながり"],["cands","候補・除外"],["guide","解説"]];
 const S = {tab:"summary", theme: localStorage.getItem('tr-theme')||'auto'};
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fmt = n => n === null || n === undefined || n === "" ? '<span class="muted">-</span>' : (typeof n === "number" ? n.toLocaleString("ja-JP") : esc(n));
@@ -277,14 +277,23 @@ function renderAccounts(){
 }
 
 function renderRegions(){
-  const cards = D.regions.map(r => '<div class="card"><h3>' + esc(r.region) + '</h3>' +
-    '<div class="small">アカウント <b>' + r.accounts + '</b> ・ 地域名を含む投稿 <b>' + r.posts_mentioning + '</b> ・ いいね中央値 ' + fmt(r.median_likes) + ' ・ 最大 ' + fmt(r.max_likes) + '</div>' +
-    (r.top_topics.length ? '<div class="small">主なトピック: ' + chips(r.top_topics) + '</div>' : "") + (r.places && r.places.length ? '<div class="small">地名: ' + chips(r.places) + '</div>' : "") +
-    '<div class="small">誘導: ' + (Object.entries(r.funnels||{}).map(([k,v]) => '<span class="chip">' + esc(k) + ' ' + v + '</span>').join("") || '<span class="muted">なし</span>') + '</div>' +
-    '<ul class="plist small">' + r.top_accounts.map(a => '<li>' + uLink(a.username) + ' <span class="muted">フォロワー' + fmt(a.followers) + ' ・ 最大' + fmt(a.max_likes) + 'いいね ・ ' + esc(a.genre) + '</span></li>').join("") + '</ul></div>').join("");
-  const cols = [{label:"アカウント", key:"username", render:a => uLink(a.username)},{label:"地域", key:"region"},{label:"その他の地名", key:"other_places", render:a => chips(a.other_places)},
-    {label:"ジャンル", key:"genre"},{label:"フォロワー", key:"followers", num:true},{label:"最大いいね", key:"max_likes", num:true},{label:"主なトピック", key:"top_topics", render:a => chips(a.top_topics)},{label:"プロフィール", key:"bio", cls:"small txt", render:a => esc(short(a.bio, 80))}];
-  return '<div class="grid2">' + cards + '</div><div class="card"><h2>地域別アカウント一覧</h2>' + table("region-acc", cols, D.accounts, {sort:5, filters:[{key:"region", label:"地域"},{key:"genre", label:"ジャンル"}]}) + '</div>';
+  const strict = !!(D.meta && D.meta.strict_focus);
+  const bd = (D.summary.region_breakdown || []).map(r => '<span class="chip">' + esc(r.region) + ' ' + fmt(r.accounts) + '垢 / ' + fmt(r.posts) + '投稿</span>').join(" ");
+  const cards = D.regions.map(r => '<div class="card"><h3>📍 ' + esc(r.region) + ' <span class="muted small">' + fmt(r.accounts) + '垢 ・ ' + fmt(r.posts !== undefined ? r.posts : r.posts_mentioning) + '投稿 ・ いいね中央値 ' + fmt(r.median_likes) + ' ・ 最大 ' + fmt(r.max_likes) + 'いいね</span></h3>' +
+    ((r.places && r.places.length) ? '<div class="small">検出した地名: ' + chips(r.places) + '</div>' : '') +
+    '<div class="small">人気タグ: ' + (r.top_topics && r.top_topics.length ? chips(r.top_topics) : '<span class="muted">なし</span>') + '</div>' +
+    '<div class="small" style="margin-top:6px"><b>注目アカウント</b></div>' +
+    '<ul class="plist small">' + (r.top_accounts.map(a => '<li>' + uLink(a.username) + ' <span class="muted">フォロワー' + fmt(a.followers) + ' ・ 最大' + fmt(a.max_likes) + 'いいね' + ((a.persona_signals && a.persona_signals.length) ? ' ・ ' + esc(a.persona_signals.join("・")) : '') + '</span></li>').join("") || '<li class="muted">なし</li>') + '</ul>' +
+    ((r.hot_posts && r.hot_posts.length) ? '<div class="small" style="margin-top:6px"><b>伸びている投稿</b></div><ul class="plist small">' + r.hot_posts.map(p => '<li>' + pLink(p.url, short(p.text || "投稿", 60)) + ' <span class="muted">@' + esc(p.username) + ' ・ ' + fmt(p.likes) + 'いいね ・ ' + esc(p.posted_at || "") + '</span></li>').join("") + '</ul>' : '') +
+    '</div>').join("");
+  const cols = [{label:"アカウント", key:"username", render:a => uLink(a.username)},{label:"表示名", key:"display_name"},{label:"地域", key:"region"},
+    {label:"地域の根拠", key:"region_source"},{label:"検出した地名", key:"region_places", render:a => chips(a.region_places || a.other_places)},
+    {label:"女の子/ネカマ シグナル", key:"persona_signals", render:a => chips((a.persona_signals || []).slice(0,5))},
+    {label:"フォロワー", key:"followers", num:true},{label:"投稿数", key:"posts_observed", num:true},{label:"最大いいね", key:"max_likes", num:true},{label:"主なトピック", key:"top_topics", render:a => chips(a.top_topics)},{label:"プロフィール", key:"bio", cls:"small txt", render:a => esc(short(a.bio, 80))}];
+  return '<div class="card"><h2>' + (strict ? '地域別 女の子・ネカマアカウント分析' : '地域別分析') + '</h2><p class="small muted">' +
+    (strict ? '地域（プロフィール・表示名・ハッシュタグ・投稿から判定）と、女の子/ネカマとしての発信シグナルの両方を満たすアカウントだけを集計しています。男性アカウント、企業・店舗・イベント・情報発信アカウント、未成年明記、業者・スパム、地域不明のアカウントは「候補・除外」タブの除外リストに理由付きで記録されます。' : '') +
+    '</p><div>' + (bd || '<span class="muted">地域データなし</span>') + '</div></div>' +
+    '<div class="grid2">' + (cards || '<div class="card muted">対象アカウントがありません</div>') + '</div><div class="card"><h2>地域別アカウント一覧</h2>' + table("region-acc", cols, D.accounts, {sort:6, filters:[{key:"region", label:"地域"},{key:"genre", label:"ジャンル"}]}) + '</div>';
 }
 
 function renderLinks(){
@@ -304,7 +313,7 @@ function renderCands(){
     {label:"見つかった検索語", key:"found_by"},{label:"出現回数", key:"hits", num:true},{label:"フォロワー", key:"followers", num:true},
     {label:"サンプル投稿", key:"sample_text", cls:"txt small", render:c => c.sample_url ? pLink(c.sample_url, c.sample_text || "投稿") : esc(c.sample_text)},
     {label:"理由", key:"reason", cls:"small"},{label:"最終検出", key:"last_seen", render:c => esc((c.last_seen||"").replace("T"," ").slice(0,16))}];
-  const ecols = [{label:"アカウント", key:"username", render:e => uLink(e.username)},{label:"種別", key:"kind", render:e => '<span class="chip">' + esc({manual:"手動", underage:"未成年", spam:"業者/スパム", config:"設定ファイル", import:"インポート"}[e.kind] || e.kind) + '</span>'},
+  const ecols = [{label:"アカウント", key:"username", render:e => uLink(e.username)},{label:"種別", key:"kind", render:e => '<span class="chip">' + esc({manual:"手動", underage:"未成年", spam:"業者/スパム", config:"設定ファイル", import:"インポート", offtarget:"対象外"}[e.kind] || e.kind) + '</span>'},
     {label:"理由", key:"reason"},{label:"登録日時", key:"created_at", render:e => esc((e.created_at||"").replace("T"," ").slice(0,16))}];
   const ucols = [{label:"アカウント", key:"username", render:e => uLink(e.username)},{label:"状態", key:"status"},{label:"エラー", key:"last_error"}];
   return '<div class="card"><h2>新規候補（検索で見つかったアカウント）</h2><p class="small muted">追跡に追加するには <code>python3 run.py --add @ユーザー名</code>、除外するには <code>python3 run.py --exclude @ユーザー名</code> を実行してください。</p>' +
